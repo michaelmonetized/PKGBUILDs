@@ -5,6 +5,7 @@
 from xdg import BaseDirectory
 import sys
 import os
+import re
 import pexpect
 import subprocess
 import time
@@ -84,16 +85,18 @@ def download(url, data_dir):
 def muvm(cmd):
     return pexpect.spawn("muvm", ["--"] + cmd)
 
-# Kludge to check if the window is open. Without muvm-interactive, this muvm
-# call is one-shot so we poll a file to grab the output. Fortunately, it
-# doesn't really matter if we're late, as long as we eventually notice that
-# Steam is open.
-def is_steam_open(path):
-    tmp = f'{path}/status.txt'
-    with open(tmp, 'w') as f:
-        f.write("not ready")
+# Check if the Steam window is open via xwininfo. Fortunately, it doesn't really
+# matter if we're slightly late, as long as we eventually notice Steam is open.
+STEAM_WINDOW_RE = re.compile(r'Steam Big|"Steam":.*steamwebhelper')
 
-    return subprocess.run('xwininfo -tree -root|grep -E \'Steam Big|"Steam":.*steamwebhelper\'', shell=True).returncode == 0
+def is_steam_open(path):
+    res = subprocess.run(
+        ["xwininfo", "-tree", "-root"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    return res.returncode == 0 and STEAM_WINDOW_RE.search(res.stdout) is not None
 
 aborting = False
 
@@ -103,7 +106,7 @@ def watch_steam(path):
     global aborting
     while not steam_is_ready and not aborting:
         steam_is_ready = is_steam_open(path)
-        time.sleep(0.1)
+        time.sleep(0.5)
 
 steam = None
 
