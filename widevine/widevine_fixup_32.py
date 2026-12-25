@@ -27,6 +27,7 @@ Original script:
 https://gist.github.com/DavidBuchanan314/c6b97add51b97e4c3ee95dc890f9e3c8
 """
 
+import os
 import sys
 
 verbose = False
@@ -174,17 +175,19 @@ inject_addr = None
 injected_code = bytes.fromhex("e203002a20fc5f880300020b23fc0488a4ffff35c0035fd6e203002a20fc5f8822fc0388c3ffff35c0035fd6")
 
 with open(args[0], "rb") as infile:
-    elf = bytearray(infile.read())
+    elf_length = os.fstat(infile.fileno()).st_size
+    elf = bytearray(elf_length + 0x100000) # pre-expand the buffer by more than enough
+    nread = infile.readinto(memoryview(elf)[:elf_length])
+    if nread != elf_length:
+        elf_length = nread
 
 print(f"Fixing up ChromeOS Widevine CDM module for Linux compatibility...")
 
-elf_length = len(elf)
-elf += bytearray(0x100000) # pre-expand the buffer by more than enough
-
+mv = memoryview(elf)
 ehdr = Elf32_Ehdr.from_buffer(elf)
 
 phdrs = [
-    Elf32_Phdr.from_buffer(memoryview(elf)[ehdr.e_phoff + i * ehdr.e_phentsize:])
+    Elf32_Phdr.from_buffer(mv[ehdr.e_phoff + i * ehdr.e_phentsize:])
     for i in range(ehdr.e_phnum)
 ]
 
@@ -224,7 +227,8 @@ for phdr in phdrs:
                 log(f"  Also injecting code at offset {hex(phdr.p_offset)}")
             else:
                 pad_bytes = bytes(delta_needed)
-            elf[phdr.p_offset:] = pad_bytes + elf[phdr.p_offset:-delta_needed]
+            mv[phdr.p_offset + delta_needed:] = mv[phdr.p_offset:-delta_needed]
+            mv[phdr.p_offset:phdr.p_offset + delta_needed] = pad_bytes
             adjustments.append((phdr.p_offset, delta_needed))
             elf_length += delta_needed
             phdr.p_offset += delta_needed

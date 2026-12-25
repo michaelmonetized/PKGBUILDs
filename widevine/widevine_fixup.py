@@ -27,6 +27,8 @@ Original script:
 https://gist.github.com/DavidBuchanan314/c6b97add51b97e4c3ee95dc890f9e3c8
 """
 
+import os
+import struct
 import sys
 
 verbose = False
@@ -223,17 +225,19 @@ b4c:   d65f03c0        ret
 injected_code = bytes.fromhex("e203002a20fc5f880300020b23fc0488a4ffff35c0035fd6e203002a20fc5f8822fc0388c3ffff35c0035fd6")
 
 with open(args[0], "rb") as infile:
-    elf = bytearray(infile.read())
+    elf_length = os.fstat(infile.fileno()).st_size
+    elf = bytearray(elf_length + 0x100000) # pre-expand the buffer by more than enough
+    nread = infile.readinto(memoryview(elf)[:elf_length])
+    if nread != elf_length:
+        elf_length = nread
 
 print(f"Fixing up ChromeOS Widevine CDM module for Linux compatibility...")
 
-elf_length = len(elf)
-elf += bytearray(0x100000) # pre-expand the buffer by more than enough
-
+mv = memoryview(elf)
 ehdr = Elf64_Ehdr.from_buffer(elf)
 
 phdrs = [
-    Elf64_Phdr.from_buffer(memoryview(elf)[ehdr.e_phoff + i * ehdr.e_phentsize:])
+    Elf64_Phdr.from_buffer(mv[ehdr.e_phoff + i * ehdr.e_phentsize:])
     for i in range(ehdr.e_phnum)
 ]
 
@@ -273,7 +277,8 @@ for phdr in phdrs:
                 log(f"  Also injecting code at offset {hex(phdr.p_offset)}")
             else:
                 pad_bytes = bytes(delta_needed)
-            elf[phdr.p_offset:] = pad_bytes + elf[phdr.p_offset:-delta_needed]
+            mv[phdr.p_offset + delta_needed:] = mv[phdr.p_offset:-delta_needed]
+            mv[phdr.p_offset:phdr.p_offset + delta_needed] = pad_bytes
             adjustments.append((phdr.p_offset, delta_needed))
             elf_length += delta_needed
             phdr.p_offset += delta_needed
@@ -307,7 +312,7 @@ free_addr = inject_addr + len(injected_code)
 ehdr.e_shoff = adjust_offset(ehdr.e_shoff)
 
 shdrs = [
-    Elf64_Shdr.from_buffer(memoryview(elf)[ehdr.e_shoff + i * ehdr.e_shentsize:])
+    Elf64_Shdr.from_buffer(mv[ehdr.e_shoff + i * ehdr.e_shentsize:])
     for i in range(ehdr.e_shnum)
 ]
 
@@ -333,13 +338,18 @@ shdr_by_name = {
 
 # XXX: unfortunately this does not do anything useful!
 # It doesn't hurt either, so I'm leaving it here just in case.
+TARGET_SYMS = frozenset((b"__aarch64_ldadd4_acq_rel", b"__aarch64_swp4_acq_rel"))
 dynsym = shdr_by_name[b".dynsym"]
 dynstr = shdr_by_name[b".dynstr"]
+dynstr_bytes = bytes(mv[dynstr.sh_offset:dynstr.sh_offset + dynstr.sh_size])
 for i in range(0, dynsym.sh_size, dynsym.sh_entsize):
-    sym = Elf64_Sym.from_buffer(memoryview(elf)[dynsym.sh_offset + i:])
-    name = resolve_string(elf, dynstr, sym.st_name)
-    if name in [b"__aarch64_ldadd4_acq_rel", b"__aarch64_swp4_acq_rel"]:
+    sym_off = dynsym.sh_offset + i
+    st_name = struct.unpack_from("<I", mv, sym_off)[0]
+    str_end = dynstr_bytes.find(b"\0", st_name)
+    name = dynstr_bytes[st_name:str_end] if str_end != -1 else resolve_string(elf, dynstr, st_name)
+    if name in TARGET_SYMS:
         log(f"  Weak binding {name}")
+        sym = Elf64_Sym.from_buffer(mv[sym_off:])
         sym.st_info = (sym.st_info & 0x0f) | (2 << 4) # STB_WEAK
 
 """
@@ -353,12 +363,16 @@ for i in range(0, dynamic.sh_size, dynamic.sh_entsize):
         dynstr.sh_size = (inject_addr - dynstr.sh_offset) + len(PATH_TO_INJECT) + 1
 """
 
+# Pre-split .dynstr once so .rela.plt symbol lookups are O(1) instead of O(R * S).
+dynstr_strings = dynstr_bytes.split(b"\0")
 rela_plt = shdr_by_name[b".rela.plt"]
 for i in range(0, rela_plt.sh_size, rela_plt.sh_entsize):
-    rela = Elf64_Rela.from_buffer(memoryview(elf)[rela_plt.sh_offset + i:])
-    sym = resolve_string(elf, dynstr, rela.r_symbol, count=True)
-    if sym in [b"__aarch64_ldadd4_acq_rel", b"__aarch64_swp4_acq_rel"]:
+    rela_off = rela_plt.sh_offset + i
+    r_symbol = struct.unpack_from("<I", mv, rela_off + 12)[0]
+    sym = dynstr_strings[r_symbol] if r_symbol < len(dynstr_strings) else resolve_string(elf, dynstr, r_symbol, count=True)
+    if sym in TARGET_SYMS:
         log(f"  Modifying {sym} plt reloc to point into injected code")
+        rela = Elf64_Rela.from_buffer(mv[rela_off:])
         rela.r_type = 1027 # R_AARCH64_RELATIVE
         rela.r_addend = inject_addr
         if sym == b"__aarch64_swp4_acq_rel":
